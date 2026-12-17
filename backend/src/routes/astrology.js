@@ -7,14 +7,18 @@ const router = express.Router();
 router.use(authRequired);
 
 function validateBirthDetails(body) {
-  const required = ['birthDate', 'birthTime', 'birthLocation', 'latitude', 'longitude', 'timezone'];
+  const required = ['fullName', 'birthDate', 'birthTime', 'birthLocation', 'latitude', 'longitude', 'timezone', 'timezoneIana', 'utcOffset'];
   if (required.some((key) => body[key] === undefined || body[key] === null || body[key] === '')) {
     return 'All birth details are required';
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(body.birthDate)) return 'Enter a valid birth date';
   if (!/^\d{2}:\d{2}$/.test(body.birthTime)) return 'Enter a valid birth time';
+  if (!String(body.fullName).trim()) return 'Full name is required';
   if (Math.abs(Number(body.latitude)) > 90 || Math.abs(Number(body.longitude)) > 180) {
     return 'Birth coordinates are outside valid ranges';
+  }
+  if (!/^[-+]?(?:14(?:\.0)?|(?:[0-9]|1[0-3])(?:\.0|\.25|\.5|\.75)?)$/.test(String(body.utcOffset))) {
+    return 'Enter a valid UTC offset';
   }
   return null;
 }
@@ -54,12 +58,15 @@ router.post('/generate', async (req, res) => {
     const reportData = response.data;
     const report = await AstrologyReport.create({
       userId: req.user.id,
+      fullName: req.body.fullName.trim(),
       birthDate: req.body.birthDate,
       birthTime: req.body.birthTime,
       birthLocation: req.body.birthLocation.trim(),
       latitude: Number(req.body.latitude),
       longitude: Number(req.body.longitude),
       timezone: Number(req.body.timezone),
+      timezoneIana: req.body.timezoneIana,
+      utcOffset: Number(req.body.utcOffset),
       reportData
     });
     res.status(201).json(formatReport(report));
@@ -78,12 +85,15 @@ router.post('/generate', async (req, res) => {
 function formatReport(row) {
   return {
     id: row._id,
+    fullName: row.fullName,
     birthDate: row.birthDate,
     birthTime: row.birthTime,
     birthLocation: row.birthLocation,
     latitude: row.latitude,
     longitude: row.longitude,
     timezone: row.timezone,
+    timezoneIana: row.timezoneIana,
+    utcOffset: row.utcOffset,
     reportData: row.reportData,
     createdAt: row.createdAt
   };

@@ -93,21 +93,207 @@ function Dashboard() {
   </>
 }
 
-const birthSchema = z.object({ birthDate: z.string().min(1, 'Birth date is required'), birthTime: z.string().min(1, 'Birth time is required'), birthLocation: z.string().min(2, 'Birth location is required'), latitude: z.coerce.number({ invalid_type_error: 'Enter latitude' }).min(-90).max(90), longitude: z.coerce.number({ invalid_type_error: 'Enter longitude' }).min(-180).max(180), timezone: z.coerce.number({ invalid_type_error: 'Enter timezone' }).min(-12).max(14) })
+const birthSchema = z.object({
+  fullName: z.string().min(2, 'Full name is required'),
+  birthDate: z.string().min(1, 'Birth date is required'),
+  birthTime: z.string().min(1, 'Birth time is required'),
+  birthLocation: z.string().min(2, 'Select your birth city')
+})
+
+function formatLocation(city) {
+  return [city.name, city.admin1, city.country].filter(Boolean).join(', ')
+}
+
+function calculateUtcOffset(timeZone, birthDate, birthTime) {
+  if (!timeZone || !birthDate || !birthTime) return null
+  const [year, month, date] = birthDate.split('-').map(Number)
+  const [hours, minutes] = birthTime.split(':').map(Number)
+  const utcAsIfLocal = Date.UTC(year, month - 1, date, hours, minutes, 0)
+
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(new Date(utcAsIfLocal))
+  const values = Object.fromEntries(parts.filter((part) => part.type !== 'literal').map((part) => [part.type, Number(part.value)]))
+  const representedUtc = Date.UTC(values.year, values.month - 1, values.day, values.hour, values.minute, values.second)
+  const offsetMinutes = (representedUtc - utcAsIfLocal) / 60000
+  return offsetMinutes / 60
+}
+
+async function resolveTimezone(latitude, longitude) {
+  try {
+    const { data } = await axios.get('https://api.open-meteo.com/v1/forecast', {
+      params: { latitude, longitude, timezone: 'auto', forecast_days: 1 }
+    })
+    return data.timezone || null
+  } catch {
+    return null
+  }
+}
+
 function BirthDetails() {
-  const navigate = useNavigate(); const [serverError, setServerError] = useState('')
-  const { register, handleSubmit, formState: { errors, isSubmitting } } = useForm({ resolver: zodResolver(birthSchema), defaultValues: { timezone: 5.5 } })
-  const submit = async (values) => { setServerError(''); try { const { data } = await api.post('/astrology/generate', values); navigate(`/report/${data.id}`) } catch (err) { setServerError(err.response?.data?.message || 'Unable to generate report') } }
-  return <><div className="page-heading"><div><span className="eyebrow">BIRTH CHART</span><h1>Enter birth details</h1><p>Accurate details create a more meaningful reading.</p></div></div><Card className="birth-card"><form className="birth-form" onSubmit={handleSubmit(submit)}>
+  const { user } = useAuth()
+  const navigate = useNavigate()
+  const [serverError, setServerError] = useState('')
+  const [locationQuery, setLocationQuery] = useState('')
+  const [locationResults, setLocationResults] = useState([])
+  const [selectedLocation, setSelectedLocation] = useState(null)
+  const [locationLoading, setLocationLoading] = useState(false)
+  const [locationError, setLocationError] = useState('')
+  const [locationOpen, setLocationOpen] = useState(false)
+  const [timezoneLoading, setTimezoneLoading] = useState(false)
+
+  const { register, handleSubmit, setValue, watch, formState: { errors, isSubmitting } } = useForm({
+    resolver: zodResolver(birthSchema),
+    defaultValues: { fullName: user?.name || '', birthLocation: '' }
+  })
+  const birthDate = watch('birthDate')
+  const birthTime = watch('birthTime')
+
+  useEffect(() => {
+    const query = locationQuery.trim()
+    setLocationError('')
+    if (query.length < 2) {
+      setLocationResults([])
+      setLocationLoading(false)
+      return
+    }
+    const timer = window.setTimeout(async () => {
+      setLocationLoading(true)
+      try {
+        const { data } = await axios.get('https://geocoding-api.open-meteo.com/v1/search', {
+          params: { name: query, count: 8, language: 'en', format: 'json' }
+        })
+        setLocationResults(data.results || [])
+      } catch {
+        setLocationError('Location search is unavailable. Please try again.')
+        setLocationResults([])
+      } finally {
+        setLocationLoading(false)
+      }
+    }, 350)
+    return () => window.clearTimeout(timer)
+  }, [locationQuery])
+
+  useEffect(() => {
+    if (!selectedLocation) return
+    if (!birthDate || !birthTime) return
+    setTimezoneLoading(true)
+    resolveTimezone(selectedLocation.latitude, selectedLocation.longitude).then((timezoneIana) => {
+      if (timezoneIana) setSelectedLocation((current) => current ? { ...current, timezoneIana } : current)
+    }).finally(() => setTimezoneLoading(false))
+  }, [selectedLocation?.latitude, selectedLocation?.longitude, birthDate, birthTime])
+
+  const selectLocation = async (city) => {
+    const displayName = formatLocation(city)
+    setLocationQuery(displayName)
+    setLocationOpen(false)
+    setLocationError('')
+    setTimezoneLoading(true)
+    setValue('birthLocation', displayName, { shouldValidate: true })
+    const timezoneIana = city.timezone || await resolveTimezone(city.latitude, city.longitude)
+    setSelectedLocation({
+      name: city.name,
+      country: city.country,
+      admin1: city.admin1,
+      displayName,
+      latitude: city.latitude,
+      longitude: city.longitude,
+      timezoneIana
+    })
+    setTimezoneLoading(false)
+  }
+
+  const submit = async (values) => {
+    setServerError('')
+    if (!selectedLocation?.latitude || !selectedLocation?.longitude) {
+      setServerError('Please select a birth city from the location suggestions.')
+      return
+    }
+    let timezoneIana = selectedLocation.timezoneIana
+    if (!timezoneIana) timezoneIana = await resolveTimezone(selectedLocation.latitude, selectedLocation.longitude)
+    if (!timezoneIana) {
+      setServerError('Unable to determine the timezone for the selected city.')
+      return
+    }
+    const utcOffset = calculateUtcOffset(timezoneIana, values.birthDate, values.birthTime)
+    if (utcOffset === null) {
+      setServerError('Unable to calculate the UTC offset for the selected birth details.')
+      return
+    }
+    try {
+      const { data } = await api.post('/astrology/generate', {
+        fullName: values.fullName,
+        birthDate: values.birthDate,
+        birthTime: values.birthTime,
+        birthLocation: selectedLocation.displayName,
+        latitude: selectedLocation.latitude,
+        longitude: selectedLocation.longitude,
+        timezone: utcOffset,
+        timezoneIana,
+        utcOffset
+      })
+      navigate(`/report/${data.id}`)
+    } catch (err) {
+      setServerError(err.response?.data?.message || 'Unable to generate report')
+    }
+  }
+
+  const utcOffset = selectedLocation?.timezoneIana
+    ? calculateUtcOffset(selectedLocation.timezoneIana, birthDate, birthTime)
+    : null
+
+  return <><div className="page-heading"><div><span className="eyebrow">BIRTH CHART</span><h1>Enter birth details</h1><p>We will calculate the location and timezone automatically.</p></div></div><Card className="birth-card"><form className="birth-form" onSubmit={handleSubmit(submit)}>
     {serverError && <div className="alert error"><AlertCircle size={16} />{serverError}</div>}
     <div className="form-grid">
+      <label className="span-2"><UserRound size={15} />Full name<input {...register('fullName')} placeholder="Aarav Sharma" /></label><FieldError>{errors.fullName?.message}</FieldError>
       <label><CalendarDays size={15} />Birth date<input type="date" {...register('birthDate')} /></label><FieldError>{errors.birthDate?.message}</FieldError>
       <label><Clock3 size={15} />Birth time<input type="time" {...register('birthTime')} /></label><FieldError>{errors.birthTime?.message}</FieldError>
-      <label className="span-2"><MapPin size={15} />Birth location<input {...register('birthLocation')} placeholder="Mumbai, Maharashtra, India" /></label><FieldError>{errors.birthLocation?.message}</FieldError>
-      <label>Latitude<input type="number" step="0.0001" {...register('latitude')} placeholder="19.0760" /></label><FieldError>{errors.latitude?.message}</FieldError>
-      <label>Longitude<input type="number" step="0.0001" {...register('longitude')} placeholder="72.8777" /></label><FieldError>{errors.longitude?.message}</FieldError>
-      <label className="span-2">Timezone offset from UTC<input type="number" step="0.5" {...register('timezone')} /></label><FieldError>{errors.timezone?.message}</FieldError>
-    </div><div className="form-actions"><Button type="button" variant="secondary" onClick={() => navigate(-1)}>Cancel</Button><Button type="submit" disabled={isSubmitting}>{isSubmitting ? <LoaderCircle className="spin" size={18} /> : <Sparkles size={17} />}{isSubmitting ? 'Reading the stars...' : 'Generate report'}</Button></div>
+      <div className="location-field span-2">
+        <label><MapPin size={15} />Birth location</label>
+        <div className="location-input-wrap">
+          <input
+            value={locationQuery}
+            onChange={(event) => {
+              setLocationQuery(event.target.value)
+              setLocationOpen(true)
+              setSelectedLocation(null)
+              setValue('birthLocation', event.target.value, { shouldValidate: true })
+            }}
+            onFocus={() => locationQuery.length >= 2 && setLocationOpen(true)}
+            placeholder="Search for a city"
+            autoComplete="off"
+          />
+          {locationLoading && <LoaderCircle className="spin location-spinner" size={17} />}
+        </div>
+        {locationOpen && locationQuery.trim().length >= 2 && (
+          <div className="location-menu">
+            {locationLoading && <div className="location-state">Searching cities...</div>}
+            {!locationLoading && locationError && <div className="location-state location-error">{locationError}</div>}
+            {!locationLoading && !locationError && locationResults.length === 0 && <div className="location-state">No matching cities found</div>}
+            {!locationLoading && locationResults.map((city) => (
+              <button type="button" key={`${city.id}-${city.latitude}-${city.longitude}`} onClick={() => selectLocation(city)}>
+                <MapPin size={15} /><span><strong>{city.name}</strong><small>{[city.admin1, city.country].filter(Boolean).join(', ')}</small></span>
+              </button>
+            ))}
+          </div>
+        )}
+        {selectedLocation && (
+          <div className="selected-location"><MapPin size={15} /><span><strong>{selectedLocation.name}</strong>, {selectedLocation.admin1 ? `${selectedLocation.admin1}, ` : ''}{selectedLocation.country}</span></div>
+        )}
+        {timezoneLoading && <div className="timezone-status"><LoaderCircle className="spin" size={14} />Determining timezone...</div>}
+        {!timezoneLoading && selectedLocation?.timezoneIana && utcOffset !== null && (
+          <div className="timezone-status">Timezone: {selectedLocation.timezoneIana} • UTC {utcOffset >= 0 ? '+' : ''}{utcOffset}</div>
+        )}
+        <FieldError>{errors.birthLocation?.message}</FieldError>
+      </div>
+    </div><div className="form-actions"><Button type="button" variant="secondary" onClick={() => navigate(-1)}>Cancel</Button><Button type="submit" disabled={isSubmitting || timezoneLoading}>{isSubmitting ? <LoaderCircle className="spin" size={18} /> : <Sparkles size={17} />}{isSubmitting ? 'Reading the stars...' : 'Generate report'}</Button></div>
   </form></Card></>
 }
 
